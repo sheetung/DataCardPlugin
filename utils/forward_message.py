@@ -86,11 +86,11 @@ class ForwardMessageSender:
                     f"{self.http_url}/send_forward_msg",
                     json=message_data,
                     headers=self.headers,
-                    timeout=aiohttp.ClientTimeout(total=30)
+                    timeout=aiohttp.ClientTimeout(total=5)
                 ) as response:
                     result = await response.json()
 
-                    if response.status == 200:
+                    if response.status == 200 and result.get("retcode") == 0:
                         return {
                             "success": True,
                             "data": result

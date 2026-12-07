@@ -1,5 +1,7 @@
 import aiohttp
 import re
+import unicodedata
+from decimal import Decimal
 
 BASE_URL = "https://172.lot-ml.com"
 HEADERS = {
@@ -26,6 +28,9 @@ PROVINCES = [
 
 # 运营商关键词（核心匹配词）
 OPERATORS = ["移动", "联通", "广电"]
+PRICE_QUERY = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*元(?:\s*/\s*月)?")
+TITLE_PRICE = re.compile(r"(?<![0-9.])([0-9]+(?:\.[0-9]+)?)\s*元")
+CURRENT_PRICE = re.compile(r"([0-9]+(?:\.[0-9]+)?)(?:\s*元(?:\s*/\s*月)?)?")
 
 # 省份到省会城市的映射
 PROVINCE_CAPITALS = {
@@ -67,6 +72,8 @@ PROVINCE_CAPITALS = {
 
 
 async def get_all_products(keyword, llkshop_id='3abcd2e80b9b4694'):
+    price_query = PRICE_QUERY.fullmatch(unicodedata.normalize("NFKC", keyword).strip())
+    price = Decimal(price_query.group(1)) if price_query else None
     # 处理运营商关键词（提取核心词，如"移动卡"→"移动"）
     core_keyword = keyword
     for op in OPERATORS:
@@ -92,7 +99,7 @@ async def get_all_products(keyword, llkshop_id='3abcd2e80b9b4694'):
     else:
         # 价格或其他关键词搜索
         form_data = {
-            "title": keyword,
+            "title": f"{price.normalize():f}元" if price is not None else keyword,
             "PriceTime": "优惠时间",
             "LiuLiang": "可用流量",
             "Tonghua": "通话时长",
@@ -107,14 +114,11 @@ async def get_all_products(keyword, llkshop_id='3abcd2e80b9b4694'):
     request_headers = HEADERS.copy()
     request_headers['Referer'] = f"{BASE_URL}/ProductEn/Index/{llkshop_id}"
 
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(url, data=form_data, headers=request_headers) as response:
-                response.raise_for_status()
-                json_data = await response.json()
-    except Exception as e:
-        print(f"请求失败: {e}")
-        return []
+    timeout = aiohttp.ClientTimeout(total=12)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(url, data=form_data, headers=request_headers) as response:
+            response.raise_for_status()
+            json_data = await response.json()
 
     # print(f'json_data={json_data}')
 
@@ -124,13 +128,28 @@ async def get_all_products(keyword, llkshop_id='3abcd2e80b9b4694'):
     seen_names = set()  # 名称去重容器
 
     # 从JSON中获取产品列表
-    products_data = json_data.get('data', [])
+    if not isinstance(json_data, dict) or not isinstance(json_data.get('data'), list):
+        raise ValueError("Unexpected data card shop response")
+    products_data = json_data['data']
 
     for product in products_data:
+        if not isinstance(product, dict):
+            continue
         product_name = product.get('name', '')
+        if not isinstance(product_name, str) or not product_name.strip():
+            continue
 
-        # 名称模糊匹配（使用处理后的核心关键词）
-        if not re.search(re.escape(core_keyword), product_name, re.I):
+        if price is not None:
+            current_price = CURRENT_PRICE.fullmatch(str(product.get("nowPrice", "")).strip())
+            if current_price:
+                if Decimal(current_price.group(1)) != price:
+                    continue
+            elif not any(
+                Decimal(match.group(1)) == price
+                for match in TITLE_PRICE.finditer(unicodedata.normalize("NFKC", product_name))
+            ):
+                continue
+        elif not re.search(re.escape(core_keyword), product_name, re.I):
             continue
 
         # 关键去重逻辑
@@ -153,31 +172,24 @@ async def get_all_products(keyword, llkshop_id='3abcd2e80b9b4694'):
 
     return all_products
 
-# 数据提取函数
+def format_measurement(value, unit):
+    text = str(value if value is not None else "").strip()
+    amount = text.removesuffix(unit).strip()
+    if amount in {"", "-", "--", "无"} or re.fullmatch(r"0+(?:\.0+)?", amount):
+        return ""
+    return f"{text}{unit}" if re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", text) else text
+
+
 def extract_product_data(product):
-    # 从JSON对象中提取字段
-    img_url = product.get('path', '')
-    product_name = product.get('name', '')
-
-    # 处理主推
-    zhutui = '是' if product.get('zhutui', False) else '否'
-
-    # 流量信息处理
-    ty_liuliang = product.get('tyLiuliang', '0')
-    dx_liuliang = product.get('dxLiuliang', '0')
-    tonghua = product.get('tonghua', '0')
-
-    # 适用年龄
     age1 = product.get('age1', 0)
     age2 = product.get('age2', 0)
-    age_range = f"{age1}-{age2}岁" if age1 and age2 else "年龄不限"
+    age_range = f"{age1}–{age2} 岁" if age1 and age2 else ""
 
     return {
-        "md图片": f"![图片]({img_url})" if img_url else "",
-        "产品名称": product_name,
-        "通用流量": f"{ty_liuliang}G",
-        "定向流量": f"{dx_liuliang}G",
-        "通话时长": f"{tonghua}分钟",
+        "产品名称": product.get('name', ''),
+        "通用流量": format_measurement(product.get('tyLiuliang'), 'G'),
+        "定向流量": format_measurement(product.get('dxLiuliang'), 'G'),
+        "通话时长": format_measurement(product.get('tonghua'), '分钟'),
         "适用年龄": age_range
     }
 
@@ -191,7 +203,6 @@ async def search_data_cards(keyword="19元", llkshop_id='3abcd2e80b9b4694'):
             "success": False,
             "message": f"未找到包含 '{keyword}' 的产品",
             "shop_link": f"https://172.lot-ml.com/ProductEn/Index/{llkshop_id}",
-            "command_info": "流量卡< 元 > 例如：流量卡9元\n流量卡< 省 > 例如：流量卡广东",
             "results": []
         }
     else:
@@ -206,6 +217,5 @@ async def search_data_cards(keyword="19元", llkshop_id='3abcd2e80b9b4694'):
             "total_count": len(matched_products),
             "keyword": keyword,
             "shop_link": f"https://172.lot-ml.com/ProductEn/Index/{llkshop_id}",
-            "command_info": "流量卡< 元 > 例如：流量卡9元\n流量卡<省> 例如：流量卡广东",
             "results": results
         }
